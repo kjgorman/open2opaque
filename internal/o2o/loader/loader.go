@@ -7,6 +7,7 @@ package loader
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/token"
@@ -91,8 +92,45 @@ type Loader interface {
 // LoadOne is a convenience function that loads precisely one target, saving the
 // caller the mechanics of having to work with a batch of targets.
 func LoadOne(ctx context.Context, l Loader, t *Target) (*Package, error) {
-	results := make(chan LoadResult, 1)
-	l.LoadPackages(context.Background(), []*Target{t}, results)
-	res := <-results
-	return res.Package, res.Err
+	// Note that multiple packages can be matched by the same target ID, as we
+	// load test packages.
+	results, err := loadAll(ctx, l, []*Target{t})
+	if err != nil {
+		return nil, err
+	}
+
+	for _, result := range results {
+		if result.Target.ID == t.ID {
+			return result.Package, nil
+		}
+	}
+
+	return nil, nil
+}
+
+// loadAll is a convenience function that will eagerly load packages, saving the
+// caller from dealing with the concurrent channel based interface.
+func loadAll(ctx context.Context, l Loader, ts []*Target) ([]LoadResult, error) {
+	resultChan := make(chan LoadResult, len(ts))
+	go func() {
+		l.LoadPackages(ctx, ts, resultChan)
+		close(resultChan)
+	}()
+
+	var (
+		results []LoadResult
+		errs    []error
+	)
+	for result := range resultChan {
+		if result.Err != nil {
+			errs = append(errs, result.Err)
+		} else {
+			results = append(results, result)
+		}
+	}
+	if len(errs) > 0 {
+		return nil, errors.Join(errs...)
+	}
+
+	return results, nil
 }
